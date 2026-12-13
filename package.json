@@ -1,0 +1,80 @@
+{
+  "name": "@dev-zetta/microprofiler",
+  "version": "0.1.0",
+  "description": "Bounded multi-lane MicroProfiler with zero-allocation typed-array rings, Worker/IPC transports, Canvas2D timeline & overlay UI, offline HTML viewer, and Perfetto Chrome Trace export.",
+  "license": "MIT",
+  "author": "Gabriel Max <dev@zetta.app>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dev-zetta/microprofiler.git"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "microprofiler-analyze": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": {
+        "import": "./dist/index.d.ts",
+        "require": "./dist/index.d.cts"
+      },
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./ui": {
+      "types": {
+        "import": "./dist/ui/index.d.ts",
+        "require": "./dist/ui/index.d.cts"
+      },
+      "import": "./dist/ui/index.js",
+      "require": "./dist/ui/index.cjs"
+    },
+    "./node": {
+      "types": {
+        "import": "./dist/node/index.d.ts",
+        "require": "./dist/node/index.d.cts"
+      },
+      "import": "./dist/node/index.js",
+      "require": "./dist/node/index.cjs"
+    },
+    "./export-worker": {
+      "types": {
+        "import": "./dist/node/export-worker.d.ts",
+        "require": "./dist/node/export-worker.d.cts"
+      },
+      "import": "./dist/node/export-worker.js",
+      "require": "./dist/node/export-worker.cjs"
+    },
+    "./styles.css": "./dist/styles.css"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "sideEffects": [
+    "*.css",
+    "./dist/node/export-worker.js",
+    "./dist/node/export-worker.cjs"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/build.mjs --typecheck-only",
+    "test": "node scripts/build.mjs && node --test tests/*.test.mjs tests/*.test.cjs",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "esbuild": "^0.28.1",
+    "typescript": "^7.0.2"
+  }
+}
