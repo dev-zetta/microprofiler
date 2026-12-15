@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +22,17 @@ export async function runAnalyzeCli(argv = process.argv.slice(2)): Promise<void>
   console.log(formatTraceAnalysisText(report));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(entry: string | undefined): boolean {
+  if (!entry) return false;
+  try {
+    // npm's POSIX bin is a symlink, while Node resolves the module's real path.
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(process.argv[1])) {
   runAnalyzeCli().catch((error) => {
     console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
