@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 import {
+  analyzeProfileTrace,
   type LocatedProfilerEvent,
   locatedEventMatches,
   locatedProfilerEvents,
   summarizeProfilerTimers,
 } from "../analyze.ts";
+import { profilerSnapshotToTrace } from "../trace.ts";
 import type {
   ProfilerContextSnapshot,
   ProfilerEvent,
@@ -528,6 +530,30 @@ export class MicroProfilerTimeline {
     this.#list.replaceChildren();
     const entries = this.#entries();
     const rows = entries.filter((row) => this.#matches(row));
+    if (view === "diagnostics") {
+      if (!this.#snapshot) return;
+      const report = analyzeProfileTrace(profilerSnapshotToTrace(this.#snapshot));
+      if (report.gpuBandwidth.frameSamples > 0) {
+        this.#line(
+          `GPU bandwidth · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB total · ${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s · p95 ${(report.gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · peak ${(report.gpuBandwidth.peakUploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame}`,
+        );
+      }
+      if (report.sceneResources.totalNodes !== null || report.sceneResources.disabledNodes !== null) {
+        this.#line(
+          `Scene inventory · total nodes ${report.sceneResources.totalNodes ?? "—"} · active ${report.sceneResources.activeNodes ?? "—"} · disabled ${report.sceneResources.disabledNodes ?? "—"} · textures ${report.sceneResources.totalTextures ?? "—"} · duplicate loads ${report.sceneResources.duplicateAssetLoads}`,
+        );
+      }
+      if (report.bottleneckFindings.length === 0) {
+        this.#line("No architectural or GPU upload bandwidth findings detected in current capture.");
+        return;
+      }
+      for (const finding of report.bottleneckFindings) {
+        this.#line(
+          `[${finding.severity.toUpperCase()}] ${finding.title} — ${finding.summary} · Fix: ${finding.recommendation}`,
+        );
+      }
+      return;
+    }
     if (view === "logs") {
       for (const { lane, event } of rows
         .filter((row) => row.event.kind === "log")

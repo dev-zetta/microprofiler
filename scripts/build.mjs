@@ -16,6 +16,12 @@ function candidateRoots() {
   if (process.env.MICROPROFILER_TOOLCHAIN_ROOT) {
     roots.push(path.resolve(process.env.MICROPROFILER_TOOLCHAIN_ROOT));
   }
+  if (process.env.INIT_CWD) {
+    roots.push(path.resolve(process.env.INIT_CWD));
+  }
+  if (process.cwd() !== root) {
+    roots.push(process.cwd());
+  }
   const parent = path.resolve(root, "..");
   try {
     for (const entry of readdirSync(parent, { withFileTypes: true })) {

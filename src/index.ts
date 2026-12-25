@@ -2,6 +2,7 @@
 export * from "./analyze.ts";
 export * from "./clock-sync.ts";
 export * from "./filter.ts";
+export * from "./gpu-tracker.ts";
 export * from "./html.ts";
 export * from "./lane.ts";
 export * from "./logger.ts";

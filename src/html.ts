@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { analyzeProfileTrace } from "./analyze.ts";
 import type { ChromeTraceDocument } from "./trace.ts";
 
 function escapeEmbeddedJson(value: unknown): string {
@@ -29,6 +30,7 @@ export function createProfilerHtml(
 ): string {
   const title = escapeHtml(options.title ?? "MicroProfiler");
   const documentJson = escapeEmbeddedJson(trace);
+  const analysisJson = escapeEmbeddedJson(analyzeProfileTrace(trace));
   return String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -41,14 +43,16 @@ export function createProfilerHtml(
 </style>
 </head>
 <body>
-<header><h1>${title}</h1><button data-tab="timeline" class="active">Timeline</button><button data-tab="timers">Timers</button><button data-tab="counters">Counters</button><button data-tab="logs">Logs</button><input id="search" type="search" placeholder="Search events"><select id="thread"><option value="">All threads</option></select><select id="category"><option value="">All categories</option></select><select id="level"><option value="">All levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select><span class="summary" id="summary"></span></header>
+<header><h1>${title}</h1><button data-tab="timeline" class="active">Timeline</button><button data-tab="timers">Timers</button><button data-tab="counters">Counters</button><button data-tab="diagnostics" id="diag-tab">Diagnostics</button><button data-tab="logs">Logs</button><input id="search" type="search" placeholder="Search events"><select id="thread"><option value="">All threads</option></select><select id="category"><option value="">All categories</option></select><select id="level"><option value="">All levels</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select><span class="summary" id="summary"></span></header>
 <main>
 <section class="panel" data-panel="timeline"><div class="canvas-shell"><canvas id="timeline"></canvas></div><p class="muted">Wheel: zoom · drag: pan · double-click: reset</p></section>
 <section class="panel" data-panel="timers" hidden><table><thead><tr><th>Timer</th><th>Category</th><th>Thread</th><th>Calls</th><th>Inclusive ms</th><th>Exclusive ms</th><th>p95 ms</th><th>Max ms</th></tr></thead><tbody id="timers"></tbody></table></section>
 <section class="panel" data-panel="counters" hidden><table><thead><tr><th>Counter</th><th>Category</th><th>Thread</th><th>Samples</th><th>Latest</th><th>Min</th><th>Max</th><th>Unit</th><th>History</th></tr></thead><tbody id="counters"></tbody></table></section>
+<section class="panel" data-panel="diagnostics" hidden><p id="diag-summary" class="muted"></p><table><thead><tr><th>Severity</th><th>Kind</th><th>Title</th><th>Summary</th><th>Recommendation</th></tr></thead><tbody id="diagnostics"></tbody></table></section>
 <section class="panel" data-panel="logs" hidden><table><thead><tr><th>Time</th><th>Level</th><th>Context</th><th>Event</th><th>Fields</th></tr></thead><tbody id="logs"></tbody></table></section>
 </main><div class="tip" id="tip"></div>
 <script id="trace" type="application/json">${documentJson}</script>
+<script id="analysis" type="application/json">${analysisJson}</script>
 <script>
 (()=>{"use strict";
 const trace=JSON.parse(document.getElementById("trace").textContent);const events=trace.traceEvents||[];const meta=new Map(),threadNames=new Map();
@@ -72,6 +76,8 @@ function logRow(e){const level=esc(e.args?.level||"");return '<tr><td>'+((e.ts-g
 function renderTables(){const filtered=timed.filter(matches),childUsBy=new Map(),byThread=new Map();for(const e of filtered){const thread=e.pid+":"+e.tid,list=byThread.get(thread)||[];list.push(e);byThread.set(thread,list);}for(const list of byThread.values()){list.sort((a,b)=>a.ts-b.ts||(a.args?.depth||0)-(b.args?.depth||0));const stack=[];for(const e of list){while(stack.length&&stack.at(-1).ts+stack.at(-1).dur<=e.ts)stack.pop();for(let index=stack.length-1;index>=0;index--){const parent=stack[index];if((parent.args?.depth||0)===(e.args?.depth||0)-1&&parent.ts+parent.dur>=e.ts+e.dur){childUsBy.set(parent,(childUsBy.get(parent)||0)+e.dur);break;}}stack.push(e);}}const timersBy=new Map();for(const e of filtered){const key=e.name+"|"+e.cat+"|"+e.pid+":"+e.tid;const row=timersBy.get(key)||{e,values:[],exclusive:0};row.values.push(e.dur/1000);row.exclusive+=Math.max(0,e.dur-(childUsBy.get(e)||0))/1000;timersBy.set(key,row);}document.getElementById("timers").innerHTML=[...timersBy.values()].sort((a,b)=>b.values.reduce((x,y)=>x+y,0)-a.values.reduce((x,y)=>x+y,0)).map(timerRow).join("")||'<tr><td colspan="8" class="empty">No matching timers</td></tr>';
 const countersBy=new Map();for(const e of counters.filter(matches)){const key=e.name+"|"+e.cat+"|"+e.pid+":"+e.tid,row=countersBy.get(key)||{e,values:[]};row.values.push(Number(e.args?.value||0));countersBy.set(key,row);}document.getElementById("counters").innerHTML=[...countersBy.values()].map(counterRow).join("")||'<tr><td colspan="9" class="empty">No matching counters</td></tr>';
 document.getElementById("logs").innerHTML=logs.filter(matches).map(logRow).join("")||'<tr><td colspan="5" class="empty">No matching logs</td></tr>';}
-renderTables();draw();})();
+const analysis=JSON.parse(document.getElementById("analysis").textContent);if(analysis.bottleneckFindings?.length){document.getElementById("diag-tab").textContent="Diagnostics ("+analysis.bottleneckFindings.length+")";}
+function renderDiagnostics(){const g=analysis.gpuBandwidth||{},s=analysis.sceneResources||{},parts=[];if(g.frameSamples>0)parts.push("GPU uploads: "+(g.totalUploadBytes/1048576).toFixed(2)+" MB ("+g.uploadMegabytesPerSecond.toFixed(2)+" MB/s, p95 "+(g.p95UploadBytesPerFrame/1024).toFixed(1)+" KiB/frame, p95 draws "+g.p95DrawCallsPerFrame+")");if(s.totalNodes!==null||s.disabledNodes!==null)parts.push("Scene nodes: "+(s.totalNodes??"—")+" total, "+(s.disabledNodes??0)+" disabled, "+s.duplicateAssetLoads+" duplicate asset loads");document.getElementById("diag-summary").textContent=parts.join(" · ")||"No GPU bandwidth or scene inventory counters recorded.";document.getElementById("diagnostics").innerHTML=(analysis.bottleneckFindings||[]).map(f=>'<tr><td class="'+(f.severity==="critical"?"error":"warn")+'">'+esc(f.severity.toUpperCase())+"</td><td>"+esc(f.kind)+"</td><td>"+esc(f.title)+"</td><td>"+esc(f.summary)+"</td><td>"+esc(f.recommendation)+"</td></tr>").join("")||'<tr><td colspan="5" class="empty">No architectural or GPU bandwidth findings detected</td></tr>';}
+renderDiagnostics();renderTables();draw();})();
 </script></body></html>`;
 }

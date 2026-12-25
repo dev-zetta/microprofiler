@@ -1,4 +1,19 @@
 // SPDX-License-Identifier: MIT
+import {
+  GPU_BUFFER_UPLOAD_BYTES_COUNTER,
+  GPU_DRAW_CALLS_COUNTER,
+  GPU_STATE_RESETS_COUNTER,
+  GPU_TEXTURE_UPLOAD_BYTES_COUNTER,
+  GPU_UPLOAD_BYTES_COUNTER,
+  GPU_UPLOAD_CALLS_COUNTER,
+  SCENE_ACTIVE_NODES_COUNTER,
+  SCENE_DISABLED_NODES_COUNTER,
+  SCENE_DUPLICATE_ASSET_LOADS_COUNTER,
+  SCENE_ESTIMATED_VRAM_BYTES_COUNTER,
+  SCENE_TEXTURES_COUNTER,
+  SCENE_TOTAL_NODES_COUNTER,
+  SCENE_TOTAL_VERTICES_COUNTER,
+} from "./gpu-tracker.ts";
 import type { ChromeTraceDocument, ChromeTraceEvent } from "./trace.ts";
 import type {
   ProfilerContextSnapshot,
@@ -63,6 +78,52 @@ export interface TraceLogWarningOrError {
   readonly fields: Readonly<Record<string, unknown>> | undefined;
 }
 
+export type TraceFindingSeverity = "info" | "warn" | "critical";
+
+export type TraceFindingKind =
+  | "sustained-gpu-upload-bandwidth"
+  | "shadowed-scene-resources"
+  | "duplicate-asset-pipeline"
+  | "gpu-state-reset-churn"
+  | "high-draw-call-rate"
+  | "frame-budget-exceeded"
+  | "heavy-lifecycle-stall";
+
+export interface TraceBottleneckFinding {
+  readonly kind: TraceFindingKind;
+  readonly severity: TraceFindingSeverity;
+  readonly title: string;
+  readonly summary: string;
+  readonly recommendation: string;
+  readonly metrics: Readonly<Record<string, number | string>>;
+}
+
+export interface TraceGpuBandwidthSummary {
+  readonly frameSamples: number;
+  readonly totalUploadBytes: number;
+  readonly totalTextureUploadBytes: number;
+  readonly totalBufferUploadBytes: number;
+  readonly uploadMegabytesPerSecond: number;
+  readonly meanUploadBytesPerFrame: number;
+  readonly p95UploadBytesPerFrame: number;
+  readonly peakUploadBytesPerFrame: number;
+  readonly peakUploadCallsPerFrame: number;
+  readonly p95DrawCallsPerFrame: number;
+  readonly peakDrawCallsPerFrame: number;
+  readonly totalStateResets: number;
+}
+
+export interface TraceSceneResourceSummary {
+  readonly totalNodes: number | null;
+  readonly activeNodes: number | null;
+  readonly disabledNodes: number | null;
+  readonly disabledNodeRatio: number | null;
+  readonly totalVertices: number | null;
+  readonly totalTextures: number | null;
+  readonly estimatedVramBytes: number | null;
+  readonly duplicateAssetLoads: number;
+}
+
 export interface TraceAnalysisOptions {
   /** Counter event names treated as frame/tick intervals (ms). */
   readonly frameCounterNames?: readonly string[];
@@ -74,6 +135,26 @@ export interface TraceAnalysisOptions {
   readonly maxDominantTimers?: number;
   /** Maximum counter peaks returned. Defaults to 20. */
   readonly maxCounterPeaks?: number;
+  /** Warn threshold for sustained CPU->GPU uploads in MB/s. Defaults to 8. */
+  readonly warnGpuUploadMbps?: number;
+  /** Critical threshold for sustained CPU->GPU uploads in MB/s. Defaults to 32. */
+  readonly criticalGpuUploadMbps?: number;
+  /** Warn threshold for p95 CPU->GPU upload bytes per frame. Defaults to 262,144 (256 KiB). */
+  readonly warnGpuUploadBytesPerFrame?: number;
+  /** Critical threshold for p95 CPU->GPU upload bytes per frame. Defaults to 1,048,576 (1 MiB). */
+  readonly criticalGpuUploadBytesPerFrame?: number;
+  /** Warn threshold for disabled/hidden scene nodes. Defaults to 16. */
+  readonly warnDisabledNodeCount?: number;
+  /** Warn threshold for disabled/total scene node ratio (0..1). Defaults to 0.25. */
+  readonly warnDisabledNodeRatio?: number;
+  /** Warn threshold for p95 draw calls per frame. Defaults to 1000. */
+  readonly warnDrawCallsPerFrame?: number;
+  /** Critical threshold for p95 draw calls per frame. Defaults to 3000. */
+  readonly criticalDrawCallsPerFrame?: number;
+  /** Frame/tick p95 budget in ms when no explicit budget counter is present. Defaults to 16.67. */
+  readonly frameBudgetMs?: number;
+  /** Warn threshold for single-shot lifecycle/load spans in ms. Defaults to 50. */
+  readonly warnLifecycleSpanMs?: number;
 }
 
 export interface TraceAnalysisReport {
@@ -88,6 +169,9 @@ export interface TraceAnalysisReport {
   readonly dominantTimers: readonly Omit<ProfilerTimerSummary, "key" | "contextId">[];
   readonly counterPeaks: readonly TraceCounterSummary[];
   readonly warningsAndErrors: readonly TraceLogWarningOrError[];
+  readonly gpuBandwidth: TraceGpuBandwidthSummary;
+  readonly sceneResources: TraceSceneResourceSummary;
+  readonly bottleneckFindings: readonly TraceBottleneckFinding[];
   readonly profilerOverhead: {
     readonly samples: number;
     readonly p95Ms: number;
@@ -392,7 +476,8 @@ export function analyzeProfileTrace(
       timestampUs: span.ts,
     }));
 
-  const frameRows = (counterFrameRows.length > 0 ? counterFrameRows : spanFrameRows)
+  const allFrameSamples = counterFrameRows.length > 0 ? counterFrameRows : spanFrameRows;
+  const frameRows = [...allFrameSamples]
     .sort((left, right) => right.durationMs - left.durationMs)
     .slice(0, maxWorstFrames);
 
@@ -457,12 +542,255 @@ export function analyzeProfileTrace(
 
   const otherData = trace.otherData ?? {};
   const rawContexts = Array.isArray(otherData.contexts) ? otherData.contexts : [];
+  const rawDurationSeconds =
+    (Number(otherData.captureEndUs ?? 0) - Number(otherData.captureStartUs ?? 0)) / 1_000_000;
+  const eventTimestamps = events
+    .map((event) => (Number.isFinite(event.ts) ? Number(event.ts) : NaN))
+    .filter(Number.isFinite);
+  const fallbackDurationSeconds =
+    eventTimestamps.length >= 2
+      ? Math.max(0, (Math.max(...eventTimestamps) - Math.min(...eventTimestamps)) / 1_000_000)
+      : 0;
+  const captureDurationSeconds =
+    rawDurationSeconds > 0 ? rawDurationSeconds : fallbackDurationSeconds;
+
+  const counterValuesByName = (targetName: string): number[] => {
+    const out: number[] = [];
+    for (const row of counterGroups.values()) {
+      if (row.name === targetName) out.push(...row.values);
+    }
+    return out;
+  };
+
+  const texUploadSamples = counterValuesByName(GPU_TEXTURE_UPLOAD_BYTES_COUNTER);
+  const bufUploadSamples = counterValuesByName(GPU_BUFFER_UPLOAD_BYTES_COUNTER);
+  const explicitTotalSamples = counterValuesByName(GPU_UPLOAD_BYTES_COUNTER);
+  const uploadCallSamples = counterValuesByName(GPU_UPLOAD_CALLS_COUNTER);
+  const drawCallSamples = counterValuesByName(GPU_DRAW_CALLS_COUNTER);
+  const stateResetSamples = counterValuesByName(GPU_STATE_RESETS_COUNTER);
+
+  const totalTextureUploadBytes = texUploadSamples.reduce((sum, value) => sum + value, 0);
+  const totalBufferUploadBytes = bufUploadSamples.reduce((sum, value) => sum + value, 0);
+  const combinedSamples =
+    explicitTotalSamples.length > 0
+      ? explicitTotalSamples
+      : texUploadSamples.length > 0 || bufUploadSamples.length > 0
+        ? Array.from(
+            { length: Math.max(texUploadSamples.length, bufUploadSamples.length) },
+            (_, idx) => (texUploadSamples[idx] ?? 0) + (bufUploadSamples[idx] ?? 0),
+          )
+        : [];
+  const totalUploadBytes =
+    explicitTotalSamples.length > 0
+      ? explicitTotalSamples.reduce((sum, value) => sum + value, 0)
+      : totalTextureUploadBytes + totalBufferUploadBytes;
+  const uploadMbps =
+    captureDurationSeconds > 0
+      ? totalUploadBytes / (1024 * 1024) / captureDurationSeconds
+      : 0;
+
+  const gpuBandwidth: TraceGpuBandwidthSummary = {
+    frameSamples: combinedSamples.length,
+    totalUploadBytes,
+    totalTextureUploadBytes,
+    totalBufferUploadBytes,
+    uploadMegabytesPerSecond: Number(uploadMbps.toFixed(3)),
+    meanUploadBytesPerFrame:
+      combinedSamples.length > 0 ? totalUploadBytes / combinedSamples.length : 0,
+    p95UploadBytesPerFrame: percentile(combinedSamples, 0.95),
+    peakUploadBytesPerFrame: Math.max(...combinedSamples, 0),
+    peakUploadCallsPerFrame: Math.max(...uploadCallSamples, 0),
+    p95DrawCallsPerFrame: percentile(drawCallSamples, 0.95),
+    peakDrawCallsPerFrame: Math.max(...drawCallSamples, 0),
+    totalStateResets: stateResetSamples.reduce((sum, value) => sum + value, 0),
+  };
+
+  const latestOrNull = (name: string): number | null => {
+    const values = counterValuesByName(name);
+    return values.length > 0 ? values.at(-1)! : null;
+  };
+  const peakOrZero = (name: string): number => {
+    const values = counterValuesByName(name);
+    return values.length > 0 ? Math.max(...values, 0) : 0;
+  };
+
+  const totalNodes = latestOrNull(SCENE_TOTAL_NODES_COUNTER);
+  const activeNodes = latestOrNull(SCENE_ACTIVE_NODES_COUNTER);
+  const explicitDisabledNodes = latestOrNull(SCENE_DISABLED_NODES_COUNTER);
+  const disabledNodes =
+    explicitDisabledNodes ??
+    (totalNodes !== null && activeNodes !== null ? Math.max(0, totalNodes - activeNodes) : null);
+  const disabledNodeRatio =
+    totalNodes !== null && totalNodes > 0 && disabledNodes !== null
+      ? Number((disabledNodes / totalNodes).toFixed(4))
+      : null;
+
+  const sceneResources: TraceSceneResourceSummary = {
+    totalNodes,
+    activeNodes,
+    disabledNodes,
+    disabledNodeRatio,
+    totalVertices: latestOrNull(SCENE_TOTAL_VERTICES_COUNTER),
+    totalTextures: latestOrNull(SCENE_TEXTURES_COUNTER),
+    estimatedVramBytes: latestOrNull(SCENE_ESTIMATED_VRAM_BYTES_COUNTER),
+    duplicateAssetLoads: peakOrZero(SCENE_DUPLICATE_ASSET_LOADS_COUNTER),
+  };
+
+  const findings: TraceBottleneckFinding[] = [];
+  const warnUploadMbps = options.warnGpuUploadMbps ?? 8;
+  const criticalUploadMbps = options.criticalGpuUploadMbps ?? 32;
+  const warnUploadBpf = options.warnGpuUploadBytesPerFrame ?? 256 * 1024;
+  const criticalUploadBpf = options.criticalGpuUploadBytesPerFrame ?? 1024 * 1024;
+
+  if (
+    gpuBandwidth.uploadMegabytesPerSecond >= warnUploadMbps ||
+    gpuBandwidth.p95UploadBytesPerFrame >= warnUploadBpf
+  ) {
+    const isCritical =
+      gpuBandwidth.uploadMegabytesPerSecond >= criticalUploadMbps ||
+      gpuBandwidth.p95UploadBytesPerFrame >= criticalUploadBpf;
+    findings.push({
+      kind: "sustained-gpu-upload-bandwidth",
+      severity: isCritical ? "critical" : "warn",
+      title: "High CPU-to-GPU per-frame upload bandwidth",
+      summary: `Sustained ${gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s (${(gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB p95/frame, peak ${(gpuBandwidth.peakUploadBytesPerFrame / 1024).toFixed(1)} KiB/frame). Async driver staging often hides PCIe transfer cost from JS CPU timers while throttling CrGpuMain/compositor throughput.`,
+      recommendation:
+        "Audit texSubImage2D / writeTexture / bufferSubData callers. Static worlds, tilemaps, terrain, and sprite atlases should upload 0 B/frame during camera panning by using GPU index textures and shader UV indirection instead of CPU software blitting.",
+      metrics: {
+        uploadMbps: gpuBandwidth.uploadMegabytesPerSecond,
+        p95BytesPerFrame: gpuBandwidth.p95UploadBytesPerFrame,
+        peakBytesPerFrame: gpuBandwidth.peakUploadBytesPerFrame,
+        totalUploadBytes: gpuBandwidth.totalUploadBytes,
+      },
+    });
+  }
+
+  if (sceneResources.duplicateAssetLoads > 0) {
+    findings.push({
+      kind: "duplicate-asset-pipeline",
+      severity: "critical",
+      title: "Duplicate asset decoding or parallel rendering pipeline detected",
+      summary: `${sceneResources.duplicateAssetLoads} duplicate asset load(s) recorded in scene diagnostics.`,
+      recommendation:
+        "Trace the asset from disk/archive through CPU decode to VRAM upload and eliminate shadowed/parallel pipelines that decode or upload the same asset twice.",
+      metrics: {
+        duplicateAssetLoads: sceneResources.duplicateAssetLoads,
+      },
+    });
+  }
+
+  const warnDisabledCount = options.warnDisabledNodeCount ?? 16;
+  const warnDisabledRatio = options.warnDisabledNodeRatio ?? 0.25;
+  if (
+    disabledNodes !== null &&
+    disabledNodes >= warnDisabledCount &&
+    (disabledNodeRatio === null || disabledNodeRatio >= warnDisabledRatio)
+  ) {
+    findings.push({
+      kind: "shadowed-scene-resources",
+      severity: disabledNodeRatio !== null && disabledNodeRatio >= 0.5 ? "critical" : "warn",
+      title: "Large number of disabled/hidden scene nodes allocated in memory",
+      summary: `${disabledNodes} of ${totalNodes ?? disabledNodes} scene nodes (${disabledNodeRatio !== null ? `${(disabledNodeRatio * 100).toFixed(1)}%` : "unbounded"}) are allocated but disabled.`,
+      recommendation:
+        "Verify whether static meshes/sprites are built during level load and immediately hidden each frame by an override pass. Skip building unused geometry or dispose shadowed pipelines.",
+      metrics: {
+        disabledNodes,
+        ...(totalNodes !== null ? { totalNodes } : {}),
+        ...(disabledNodeRatio !== null ? { disabledNodeRatio } : {}),
+      },
+    });
+  }
+
+  if (gpuBandwidth.totalStateResets > 0 && gpuBandwidth.frameSamples > 0) {
+    const resetsPerFrame = gpuBandwidth.totalStateResets / gpuBandwidth.frameSamples;
+    if (resetsPerFrame >= 1) {
+      findings.push({
+        kind: "gpu-state-reset-churn",
+        severity: resetsPerFrame >= 4 ? "critical" : "warn",
+        title: "Per-frame GPU material/pipeline state cache resets",
+        summary: `${gpuBandwidth.totalStateResets} GPU state cache resets across ${gpuBandwidth.frameSamples} frames (${resetsPerFrame.toFixed(2)}/frame), smearing shader/VAO/uniform rebind cost across downstream draw calls.`,
+        recommendation:
+          "Integrate custom passes with the engine's native material/pipeline state wrapper instead of issuing raw WebGL state mutations followed by resetCachedMaterial().",
+        metrics: {
+          totalStateResets: gpuBandwidth.totalStateResets,
+          resetsPerFrame: Number(resetsPerFrame.toFixed(3)),
+        },
+      });
+    }
+  }
+
+  const warnDraws = options.warnDrawCallsPerFrame ?? 1_000;
+  const criticalDraws = options.criticalDrawCallsPerFrame ?? 3_000;
+  if (gpuBandwidth.p95DrawCallsPerFrame >= warnDraws) {
+    findings.push({
+      kind: "high-draw-call-rate",
+      severity: gpuBandwidth.p95DrawCallsPerFrame >= criticalDraws ? "critical" : "warn",
+      title: "High GPU draw-call submission rate",
+      summary: `p95 ${gpuBandwidth.p95DrawCallsPerFrame} draw calls/frame (peak ${gpuBandwidth.peakDrawCallsPerFrame}).`,
+      recommendation:
+        "Batch static geometry, pack shared textures into atlases or 2D texture arrays, and use instanced drawing for repeated sprites/meshes.",
+      metrics: {
+        p95DrawCalls: gpuBandwidth.p95DrawCallsPerFrame,
+        peakDrawCalls: gpuBandwidth.peakDrawCallsPerFrame,
+      },
+    });
+  }
+
+  const explicitBudgets = [
+    ...counterValuesByName("Frame budget"),
+    ...counterValuesByName("Tick budget"),
+  ];
+  const budgetMs =
+    explicitBudgets.length > 0 ? explicitBudgets.at(-1)! : (options.frameBudgetMs ?? 16.67);
+  if (allFrameSamples.length > 0) {
+    const durations = allFrameSamples.map((sample) => sample.durationMs);
+    const p95FrameMs = percentile(durations, 0.95);
+    const maxFrameMs = Math.max(...durations, 0);
+    if (p95FrameMs > budgetMs + 0.01) {
+      findings.push({
+        kind: "frame-budget-exceeded",
+        severity: p95FrameMs > budgetMs * 1.5 ? "critical" : "warn",
+        title: "Frame or simulation tick p95 exceeds target budget",
+        summary: `p95 ${p95FrameMs.toFixed(2)} ms (max ${maxFrameMs.toFixed(2)} ms) exceeds ${budgetMs.toFixed(2)} ms budget.`,
+        recommendation:
+          "Inspect dominant exclusive timers AND check GPU upload bandwidth / CrGpuMain contention before micro-optimizing leaf allocations.",
+        metrics: {
+          p95FrameMs: Number(p95FrameMs.toFixed(3)),
+          maxFrameMs: Number(maxFrameMs.toFixed(3)),
+          budgetMs: Number(budgetMs.toFixed(3)),
+        },
+      });
+    }
+  }
+
+  const warnLifecycleMs = options.warnLifecycleSpanMs ?? 50;
+  for (const timer of timerRows) {
+    const isLifecycleCategory =
+      timer.category === "lifecycle" ||
+      timer.category === "load" ||
+      timer.category === "scene.load";
+    if (isLifecycleCategory && timer.maximumMs >= warnLifecycleMs) {
+      findings.push({
+        kind: "heavy-lifecycle-stall",
+        severity: timer.maximumMs >= warnLifecycleMs * 4 ? "critical" : "warn",
+        title: `Heavy lifecycle/load span: ${timer.name}`,
+        summary: `${timer.thread}/${timer.name} blocked for ${timer.maximumMs.toFixed(2)} ms (${timer.calls} call(s), self ${timer.exclusiveMs.toFixed(2)} ms).`,
+        recommendation:
+          "Audit cold scene/map loading for duplicate archive decoding, synchronous PNG/JSON decompression on the main thread, or building geometry that is later disabled.",
+        metrics: {
+          span: timer.name,
+          maximumMs: Number(timer.maximumMs.toFixed(3)),
+          exclusiveMs: Number(timer.exclusiveMs.toFixed(3)),
+          calls: timer.calls,
+        },
+      });
+    }
+  }
 
   return {
     fileVersion: otherData.schemaVersion ?? null,
     metadata: (otherData.metadata as Readonly<Record<string, unknown>> | undefined) ?? {},
-    captureDurationSeconds:
-      (Number(otherData.captureEndUs ?? 0) - Number(otherData.captureStartUs ?? 0)) / 1_000_000,
+    captureDurationSeconds,
     eventCount: events.length,
     contexts: [...threadNames.values()],
     missingLanes: Array.isArray(otherData.incompleteContexts) ? otherData.incompleteContexts : [],
@@ -475,6 +803,9 @@ export function analyzeProfileTrace(
     dominantTimers: timerRows.slice(0, maxDominantTimers),
     counterPeaks: counters.slice(0, maxCounterPeaks),
     warningsAndErrors: logs,
+    gpuBandwidth,
+    sceneResources,
+    bottleneckFindings: findings,
     profilerOverhead: {
       samples: profilerDurations.length,
       p95Ms: percentile(profilerDurations, 0.95),
@@ -542,6 +873,18 @@ export function formatTraceAnalysisText(
       ["counter", (row) => `${row.thread}/${row.name}`],
       ["peak", (row) => `${row.peak} ${row.unit}`],
       ["latest", (row) => row.latest],
+    ]),
+    ...(report.gpuBandwidth.frameSamples > 0
+      ? [
+          "",
+          `GPU bandwidth · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB total · ${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s · p95 ${(report.gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · peak ${(report.gpuBandwidth.peakUploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame}`,
+        ]
+      : []),
+    ...formatTable("Bottleneck findings", report.bottleneckFindings, [
+      ["severity", (row) => row.severity.toUpperCase()],
+      ["kind", (row) => row.kind],
+      ["title", (row) => row.title],
+      ["summary", (row) => row.summary],
     ]),
     ...formatTable("Warnings and errors", report.warningsAndErrors, [
       ["level", (row) => row.level],

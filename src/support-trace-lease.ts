@@ -5,12 +5,12 @@ import type { SupportTraceLease } from "./types.ts";
 export const SUPPORT_TRACE_MAX_LEASE_MS = 10_000;
 export const SUPPORT_TRACE_LEASE_HISTORY_LIMIT = 256;
 
-type Timer = ReturnType<typeof setTimeout>;
+export type SupportTraceTimer = ReturnType<typeof setTimeout> | number;
 
 export interface SupportTraceLeaseOptions {
   readonly now?: () => number;
-  readonly schedule?: (callback: () => void, milliseconds: number) => Timer;
-  readonly cancel?: (timer: Timer) => void;
+  readonly schedule?: (callback: () => void, milliseconds: number) => SupportTraceTimer;
+  readonly cancel?: (timer: SupportTraceTimer) => void;
 }
 
 export interface SupportTraceLeaseController {
@@ -47,14 +47,16 @@ export function createSupportTraceLeaseController(
   options: SupportTraceLeaseOptions = {},
 ): SupportTraceLeaseController {
   const now = options.now ?? Date.now;
-  const schedule = options.schedule ?? setTimeout;
-  const cancel = options.cancel ?? clearTimeout;
+  const schedule: (callback: () => void, milliseconds: number) => SupportTraceTimer =
+    options.schedule ?? setTimeout;
+  const cancel: (timer: SupportTraceTimer) => void =
+    options.cancel ?? ((timer) => clearTimeout(timer as ReturnType<typeof setTimeout>));
   const used = new Set<string>();
   let disposed = false;
   let active: {
     lease: SupportTraceLease;
     prior: { enabled: boolean; paused: boolean };
-    timer: Timer | null;
+    timer: SupportTraceTimer | null;
   } | null = null;
   const restore = () => {
     const previous = active;
@@ -84,7 +86,7 @@ export function createSupportTraceLeaseController(
       const owned = {
         lease: Object.freeze({ ...value }),
         prior: { enabled: state.enabled, paused: state.paused },
-        timer: null as Timer | null,
+        timer: null as SupportTraceTimer | null,
       };
       used.add(value.leaseId);
       active = owned;

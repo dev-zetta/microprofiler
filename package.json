@@ -1,7 +1,7 @@
 {
   "name": "@dev-zetta/microprofiler",
-  "version": "0.1.0",
-  "description": "Bounded multi-lane MicroProfiler with zero-allocation typed-array rings, Worker/IPC transports, Canvas2D timeline & overlay UI, offline HTML viewer, and Perfetto Chrome Trace export.",
+  "version": "0.2.0",
+  "description": "Bounded multi-lane MicroProfiler with zero-allocation typed-array rings, universal WebGL/WebGPU upload bandwidth & scene-resource auditing, Worker/IPC transports, Canvas2D timeline & overlay UI, offline HTML viewer, and Perfetto Chrome Trace export.",
   "license": "MIT",
   "author": "Gabriel Max <dev@zetta.app>",
   "repository": {
@@ -68,6 +68,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepare": "node scripts/build.mjs",
     "typecheck": "node scripts/build.mjs --typecheck-only",
     "test": "node scripts/build.mjs && node --test tests/*.test.mjs tests/*.test.cjs",
     "prepublishOnly": "npm test"
