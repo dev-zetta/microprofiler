@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
+import { GPU_DRAW_DURATION_MS_COUNTER } from "./gpu-timer.ts";
 import {
+  GPU_BIND_GROUPS_COUNTER,
   GPU_BUFFER_UPLOAD_BYTES_COUNTER,
   GPU_DRAW_CALLS_COUNTER,
+  GPU_LIVE_TEXTURES_COUNTER,
+  GPU_PIPELINE_SWITCHES_COUNTER,
+  GPU_RENDER_PASSES_COUNTER,
+  GPU_SMALL_TEXTURES_COUNTER,
   GPU_STATE_RESETS_COUNTER,
   GPU_TEXTURE_UPLOAD_BYTES_COUNTER,
   GPU_UPLOAD_BYTES_COUNTER,
@@ -86,6 +92,11 @@ export type TraceFindingKind =
   | "duplicate-asset-pipeline"
   | "gpu-state-reset-churn"
   | "high-draw-call-rate"
+  | "excessive-render-passes"
+  | "high-bind-group-churn"
+  | "texture-atlas-fragmentation"
+  | "excessive-active-scene-nodes"
+  | "vsync-masked-headroom"
   | "frame-budget-exceeded"
   | "heavy-lifecycle-stall";
 
@@ -110,6 +121,16 @@ export interface TraceGpuBandwidthSummary {
   readonly peakUploadCallsPerFrame: number;
   readonly p95DrawCallsPerFrame: number;
   readonly peakDrawCallsPerFrame: number;
+  readonly p95RenderPassesPerFrame: number;
+  readonly peakRenderPassesPerFrame: number;
+  readonly p95BindGroupsPerFrame: number;
+  readonly peakBindGroupsPerFrame: number;
+  readonly p95PipelineSwitchesPerFrame: number;
+  readonly peakPipelineSwitchesPerFrame: number;
+  readonly liveTextures: number | null;
+  readonly smallTextures: number | null;
+  readonly p95GpuDrawDurationMs: number | null;
+  readonly maxGpuDrawDurationMs: number | null;
   readonly totalStateResets: number;
 }
 
@@ -155,6 +176,26 @@ export interface TraceAnalysisOptions {
   readonly frameBudgetMs?: number;
   /** Warn threshold for single-shot lifecycle/load spans in ms. Defaults to 50. */
   readonly warnLifecycleSpanMs?: number;
+  /** Warn threshold for p95 render/compute passes (offscreen filter RTTs) per frame. Defaults to 8. */
+  readonly warnRenderPassesPerFrame?: number;
+  /** Critical threshold for p95 render/compute passes per frame. Defaults to 20. */
+  readonly criticalRenderPassesPerFrame?: number;
+  /** Warn threshold for p95 bind-group / texture-unit switches per frame. Defaults to 250. */
+  readonly warnBindGroupsPerFrame?: number;
+  /** Critical threshold for p95 bind-group / texture-unit switches per frame. Defaults to 800. */
+  readonly criticalBindGroupsPerFrame?: number;
+  /** Warn threshold for live un-atlased small textures (<= 128px). Defaults to 64. */
+  readonly warnSmallTextureCount?: number;
+  /** Critical threshold for live un-atlased small textures (<= 128px). Defaults to 256. */
+  readonly criticalSmallTextureCount?: number;
+  /** Warn threshold for total live GPU/scene textures. Defaults to 192. */
+  readonly warnTotalTextureCount?: number;
+  /** Warn threshold for active scene-graph nodes (sprites/meshes) before recommending instancing. Defaults to 4000. */
+  readonly warnActiveNodeCount?: number;
+  /** Critical threshold for active scene-graph nodes. Defaults to 15000. */
+  readonly criticalActiveNodeCount?: number;
+  /** Escalates VSync-masked capture detection from info to warn (for --require-uncapped benchmarks). */
+  readonly requireUncapped?: boolean;
 }
 
 export interface TraceAnalysisReport {
@@ -567,6 +608,10 @@ export function analyzeProfileTrace(
   const explicitTotalSamples = counterValuesByName(GPU_UPLOAD_BYTES_COUNTER);
   const uploadCallSamples = counterValuesByName(GPU_UPLOAD_CALLS_COUNTER);
   const drawCallSamples = counterValuesByName(GPU_DRAW_CALLS_COUNTER);
+  const renderPassSamples = counterValuesByName(GPU_RENDER_PASSES_COUNTER);
+  const bindGroupSamples = counterValuesByName(GPU_BIND_GROUPS_COUNTER);
+  const pipelineSwitchSamples = counterValuesByName(GPU_PIPELINE_SWITCHES_COUNTER);
+  const gpuDrawDurationSamples = counterValuesByName(GPU_DRAW_DURATION_MS_COUNTER);
   const stateResetSamples = counterValuesByName(GPU_STATE_RESETS_COUNTER);
 
   const totalTextureUploadBytes = texUploadSamples.reduce((sum, value) => sum + value, 0);
@@ -589,8 +634,25 @@ export function analyzeProfileTrace(
       ? totalUploadBytes / (1024 * 1024) / captureDurationSeconds
       : 0;
 
+  const latestOrNull = (name: string): number | null => {
+    const values = counterValuesByName(name);
+    return values.length > 0 ? values.at(-1)! : null;
+  };
+  const peakOrZero = (name: string): number => {
+    const values = counterValuesByName(name);
+    return values.length > 0 ? Math.max(...values, 0) : 0;
+  };
+
+  const liveTextures = latestOrNull(GPU_LIVE_TEXTURES_COUNTER);
+  const smallTextures = latestOrNull(GPU_SMALL_TEXTURES_COUNTER);
+  const effectiveFrameSamples = Math.max(
+    combinedSamples.length,
+    drawCallSamples.length,
+    renderPassSamples.length,
+  );
+
   const gpuBandwidth: TraceGpuBandwidthSummary = {
-    frameSamples: combinedSamples.length,
+    frameSamples: effectiveFrameSamples,
     totalUploadBytes,
     totalTextureUploadBytes,
     totalBufferUploadBytes,
@@ -602,16 +664,23 @@ export function analyzeProfileTrace(
     peakUploadCallsPerFrame: Math.max(...uploadCallSamples, 0),
     p95DrawCallsPerFrame: percentile(drawCallSamples, 0.95),
     peakDrawCallsPerFrame: Math.max(...drawCallSamples, 0),
+    p95RenderPassesPerFrame: percentile(renderPassSamples, 0.95),
+    peakRenderPassesPerFrame: Math.max(...renderPassSamples, 0),
+    p95BindGroupsPerFrame: percentile(bindGroupSamples, 0.95),
+    peakBindGroupsPerFrame: Math.max(...bindGroupSamples, 0),
+    p95PipelineSwitchesPerFrame: percentile(pipelineSwitchSamples, 0.95),
+    peakPipelineSwitchesPerFrame: Math.max(...pipelineSwitchSamples, 0),
+    liveTextures,
+    smallTextures,
+    p95GpuDrawDurationMs:
+      gpuDrawDurationSamples.length > 0
+        ? Number(percentile(gpuDrawDurationSamples, 0.95).toFixed(3))
+        : null,
+    maxGpuDrawDurationMs:
+      gpuDrawDurationSamples.length > 0
+        ? Number(Math.max(...gpuDrawDurationSamples, 0).toFixed(3))
+        : null,
     totalStateResets: stateResetSamples.reduce((sum, value) => sum + value, 0),
-  };
-
-  const latestOrNull = (name: string): number | null => {
-    const values = counterValuesByName(name);
-    return values.length > 0 ? values.at(-1)! : null;
-  };
-  const peakOrZero = (name: string): number => {
-    const values = counterValuesByName(name);
-    return values.length > 0 ? Math.max(...values, 0) : 0;
   };
 
   const totalNodes = latestOrNull(SCENE_TOTAL_NODES_COUNTER);
@@ -631,7 +700,7 @@ export function analyzeProfileTrace(
     disabledNodes,
     disabledNodeRatio,
     totalVertices: latestOrNull(SCENE_TOTAL_VERTICES_COUNTER),
-    totalTextures: latestOrNull(SCENE_TEXTURES_COUNTER),
+    totalTextures: latestOrNull(SCENE_TEXTURES_COUNTER) ?? liveTextures,
     estimatedVramBytes: latestOrNull(SCENE_ESTIMATED_VRAM_BYTES_COUNTER),
     duplicateAssetLoads: peakOrZero(SCENE_DUPLICATE_ASSET_LOADS_COUNTER),
   };
@@ -763,6 +832,123 @@ export function analyzeProfileTrace(
     }
   }
 
+  const warnPasses = options.warnRenderPassesPerFrame ?? 8;
+  const criticalPasses = options.criticalRenderPassesPerFrame ?? 20;
+  if (gpuBandwidth.p95RenderPassesPerFrame >= warnPasses) {
+    findings.push({
+      kind: "excessive-render-passes",
+      severity: gpuBandwidth.p95RenderPassesPerFrame >= criticalPasses ? "critical" : "warn",
+      title: "High per-frame GPU render-pass / offscreen RTT count",
+      summary: `p95 ${gpuBandwidth.p95RenderPassesPerFrame} render/compute passes per frame (peak ${gpuBandwidth.peakRenderPassesPerFrame}). Each offscreen RenderTexture/Filter pass multiplies scene traversal and GPU bandwidth.`,
+      recommendation:
+        "Audit per-object Filter attachments, dual-ambient lightmap filters, shadow cascades, and post-process RTTs. Merge lighting/occlusion math inline into the surface shader or dirty-gate static RTTs.",
+      metrics: {
+        p95RenderPasses: gpuBandwidth.p95RenderPassesPerFrame,
+        peakRenderPasses: gpuBandwidth.peakRenderPassesPerFrame,
+      },
+    });
+  }
+
+  const warnBindGroups = options.warnBindGroupsPerFrame ?? 250;
+  const criticalBindGroups = options.criticalBindGroupsPerFrame ?? 800;
+  if (gpuBandwidth.p95BindGroupsPerFrame >= warnBindGroups) {
+    findings.push({
+      kind: "high-bind-group-churn",
+      severity: gpuBandwidth.p95BindGroupsPerFrame >= criticalBindGroups ? "critical" : "warn",
+      title: "High per-frame GPU bind-group / texture-bind churn",
+      summary: `p95 ${gpuBandwidth.p95BindGroupsPerFrame} bind-group/texture binds and ${gpuBandwidth.p95PipelineSwitchesPerFrame} pipeline switches per frame across ${gpuBandwidth.p95DrawCallsPerFrame} draws.`,
+      recommendation:
+        "Pack individual sprite/tile/material textures into shared 2048-4096 atlases or TEXTURE_2D_ARRAY layers so batchers stay within multi-texture batch limits without splitting GPUBindGroups.",
+      metrics: {
+        p95BindGroups: gpuBandwidth.p95BindGroupsPerFrame,
+        peakBindGroups: gpuBandwidth.peakBindGroupsPerFrame,
+        p95PipelineSwitches: gpuBandwidth.p95PipelineSwitchesPerFrame,
+      },
+    });
+  }
+
+  const warnSmallTex = options.warnSmallTextureCount ?? 64;
+  const criticalSmallTex = options.criticalSmallTextureCount ?? 256;
+  const warnTotalTex = options.warnTotalTextureCount ?? 192;
+  const observedTextures = sceneResources.totalTextures ?? liveTextures ?? 0;
+  const observedSmallTextures = smallTextures ?? 0;
+  if (observedSmallTextures >= warnSmallTex || observedTextures >= warnTotalTex) {
+    const isCrit =
+      observedSmallTextures >= criticalSmallTex || observedTextures >= warnTotalTex * 3;
+    findings.push({
+      kind: "texture-atlas-fragmentation",
+      severity: isCrit ? "critical" : "warn",
+      title: "Un-atlased GPU texture fragmentation detected",
+      summary:
+        observedSmallTextures >= warnSmallTex
+          ? `${observedSmallTextures} small GPU textures (<= 128px) out of ${observedTextures} live textures break sprite/tile batchers and inflate descriptor/VRAM overhead.`
+          : `${observedTextures} live GPU textures allocated; distinct TextureSources break multi-texture batchers (typically 16 textures/batch).`,
+      recommendation:
+        "Pack static tiles, props, icons, and multi-direction actor clips into shared mega-atlases or TEXTURE_2D_ARRAY pages instead of 1-frame GPU textures per asset.",
+      metrics: {
+        totalTextures: observedTextures,
+        smallTextures: observedSmallTextures,
+      },
+    });
+  }
+
+  const warnActiveNodes = options.warnActiveNodeCount ?? 4_000;
+  const criticalActiveNodes = options.criticalActiveNodeCount ?? 15_000;
+  if (activeNodes !== null && activeNodes >= warnActiveNodes) {
+    findings.push({
+      kind: "excessive-active-scene-nodes",
+      severity: activeNodes >= criticalActiveNodes ? "critical" : "warn",
+      title: "Bloated active scene-graph node count (CPU traversal/culling bottleneck)",
+      summary: `${activeNodes} active scene-graph nodes (total ${totalNodes ?? activeNodes}). Representing static grids, tiles, foliage, or crowds as thousands of JS Sprite/Mesh objects wastes V8 heap and forces O(N) CPU culling.`,
+      recommendation:
+        "Replace per-tile/per-prop scene-graph objects with hardware-instanced meshes (drawIndexed with instanceCount) or a single-quad GPU index-texture lookup shader.",
+      metrics: {
+        activeNodes,
+        ...(totalNodes !== null ? { totalNodes } : {}),
+      },
+    });
+  }
+
+  // Detect VSync-capped captures hiding true CPU/GPU architectural headroom
+  const frameIntervalSamples = counterValuesByName("Frame interval");
+  if (frameIntervalSamples.length >= 20) {
+    const p50Interval = percentile(frameIntervalSamples, 0.5);
+    const p95Interval = percentile(frameIntervalSamples, 0.95);
+    const commonRefreshPeriodsMs = [16.667, 13.889, 13.333, 11.111, 8.333, 6.944];
+    const matchedPeriod = commonRefreshPeriodsMs.find(
+      (period) => Math.abs(p50Interval - period) <= 0.65 && Math.abs(p95Interval - period) <= 1.25,
+    );
+    if (matchedPeriod !== undefined) {
+      const topRenderTimer = timerRows.find(
+        (t) =>
+          t.category === "renderer" ||
+          t.category === "render" ||
+          /scene update|renderer frame|draw submission/i.test(t.name),
+      );
+      const p95CpuMs = topRenderTimer?.p95Ms ?? 0;
+      const p95GpuMs = gpuBandwidth.p95GpuDrawDurationMs ?? 0;
+      const busiestMeasuredMs = Math.max(p95CpuMs, p95GpuMs);
+      if (busiestMeasuredMs < matchedPeriod * 0.7) {
+        const approxHz = Math.round(1000 / matchedPeriod);
+        findings.push({
+          kind: "vsync-masked-headroom",
+          severity: options.requireUncapped ? "warn" : "info",
+          title: `Capture is VSync-locked (~ ${approxHz} Hz) and masks true CPU/GPU headroom`,
+          summary: `Frame interval p50 ${p50Interval.toFixed(2)} ms / p95 ${p95Interval.toFixed(2)} ms is pinned to display refresh while measured CPU p95 (${p95CpuMs.toFixed(2)} ms) and GPU p95 (${p95GpuMs.toFixed(2)} ms) stay under budget—hiding multi-millisecond architectural waste.`,
+          recommendation:
+            "Benchmark renderer changes uncapped (in Electron/Chromium pass --disable-frame-rate-limit --disable-gpu-vsync) and at worst-case zoomed-out frustums so 10x draw-call/RTT waste cannot hide under the VSync ceiling.",
+          metrics: {
+            refreshHz: approxHz,
+            p50FrameIntervalMs: Number(p50Interval.toFixed(3)),
+            p95FrameIntervalMs: Number(p95Interval.toFixed(3)),
+            p95CpuRenderMs: Number(p95CpuMs.toFixed(3)),
+            p95GpuDrawMs: Number(p95GpuMs.toFixed(3)),
+          },
+        });
+      }
+    }
+  }
+
   const warnLifecycleMs = options.warnLifecycleSpanMs ?? 50;
   for (const timer of timerRows) {
     const isLifecycleCategory =
@@ -877,7 +1063,7 @@ export function formatTraceAnalysisText(
     ...(report.gpuBandwidth.frameSamples > 0
       ? [
           "",
-          `GPU bandwidth · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB total · ${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s · p95 ${(report.gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · peak ${(report.gpuBandwidth.peakUploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame}`,
+          `GPU bandwidth · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB total (${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s, p95 ${(report.gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB/frame) · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame} · p95 passes ${report.gpuBandwidth.p95RenderPassesPerFrame} · p95 binds ${report.gpuBandwidth.p95BindGroupsPerFrame}${report.gpuBandwidth.p95GpuDrawDurationMs !== null ? ` · GPU p95 ${report.gpuBandwidth.p95GpuDrawDurationMs.toFixed(2)} ms` : ""}${report.gpuBandwidth.liveTextures !== null ? ` · textures ${report.gpuBandwidth.liveTextures} (${report.gpuBandwidth.smallTextures ?? 0} small)` : ""}`,
         ]
       : []),
     ...formatTable("Bottleneck findings", report.bottleneckFindings, [

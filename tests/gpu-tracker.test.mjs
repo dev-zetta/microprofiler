@@ -208,4 +208,202 @@ describe("Universal GPU bandwidth tracker, WebGL/WebGPU interceptors, and bottle
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  it("intercepts WebGPU GPUDevice passes, draws, render bundles, bind groups, external images, live textures, and timestamp-query hardware timer", async () => {
+    const lane = new api.ProfileLane({
+      id: "renderer",
+      processName: "WebGPU Game",
+      threadName: "Renderer main",
+      processId: 1,
+      threadId: 1,
+    });
+    lane.request({ version: 1, action: "start", session: "wgpu-dev-1", requestId: 1 });
+
+    let resolvedTimestampsNs = [1_000_000n, 3_500_000n]; // 2.5 ms GPU pass!
+    const mockQueue = {
+      writeTexture() {},
+      writeBuffer() {},
+      copyExternalImageToTexture() {},
+      submit() {},
+    };
+    const mockDevice = {
+      features: new Set(["timestamp-query"]),
+      queue: mockQueue,
+      createQuerySet() {
+        return { destroy() {} };
+      },
+      createBuffer({ size }) {
+        const backing = new ArrayBuffer(Math.max(size, 16));
+        return {
+          async mapAsync() {
+            const view = new BigInt64Array(backing);
+            view[0] = resolvedTimestampsNs[0];
+            view[1] = resolvedTimestampsNs[1];
+          },
+          getMappedRange(offset = 0, len = size) {
+            return backing.slice(offset, offset + len);
+          },
+          unmap() {},
+          destroy() {},
+        };
+      },
+      createTexture() {
+        return { destroy() {} };
+      },
+      createRenderBundleEncoder() {
+        return {
+          setPipeline() {},
+          setBindGroup() {},
+          drawIndexed() {},
+          finish() {
+            return {};
+          },
+        };
+      },
+      createCommandEncoder() {
+        return {
+          beginRenderPass(desc) {
+            mockDevice._lastPassDesc = desc;
+            return {
+              setPipeline() {},
+              setBindGroup() {},
+              drawIndexed() {},
+              executeBundles() {},
+              end() {},
+            };
+          },
+          beginComputePass() {
+            return {
+              setPipeline() {},
+              dispatchWorkgroups() {},
+              end() {},
+            };
+          },
+          resolveQuerySet() {},
+          copyBufferToBuffer() {},
+          finish() {
+            return {};
+          },
+        };
+      },
+    };
+
+    const diag = api.attachUniversalGpuDiagnostics({
+      sink: lane,
+      gpuDevice: mockDevice,
+      timerOptions: { sampleEveryNFrames: 1 },
+    });
+
+    // Allocate 70 small 78x40 tile textures + 1 large 4096x1024 mega-atlas
+    const createdSmall = [];
+    for (let i = 0; i < 70; i += 1) {
+      createdSmall.push(
+        mockDevice.createTexture({
+          size: { width: 78, height: 40, depthOrArrayLayers: 1 },
+          format: "rgba8unorm",
+          usage: 0x04,
+        }),
+      );
+    }
+    mockDevice.createTexture({
+      size: [4096, 1024, 1],
+      format: "rgba8unorm",
+      usage: 0x04,
+    });
+    createdSmall[0].destroy(); // 69 small + 1 large = 70 live textures
+
+    // Upload ImageBitmap via copyExternalImageToTexture (78x40x4 = 12,480 bytes)
+    mockQueue.copyExternalImageToTexture(
+      { source: { width: 78, height: 40 } },
+      { texture: { format: "rgba8unorm" } },
+      { width: 78, height: 40, depthOrArrayLayers: 1 },
+    );
+
+    // Record a reusable GPURenderBundle with 3 draws & 4 bind groups
+    const bEnc = mockDevice.createRenderBundleEncoder();
+    bEnc.setPipeline({});
+    for (let i = 0; i < 3; i += 1) {
+      bEnc.setBindGroup(0, {});
+      bEnc.drawIndexed(6, 1);
+    }
+    const bundle = bEnc.finish();
+
+    // Encode 1 render pass + 1 compute pass
+    const enc = mockDevice.createCommandEncoder();
+    const pass = enc.beginRenderPass({ colorAttachments: [] });
+    assert.ok(mockDevice._lastPassDesc?.timestampWrites, "Hardware timer must attach timestampWrites");
+    pass.setPipeline({});
+    pass.setBindGroup(0, {});
+    pass.drawIndexed(6, 4096);
+    pass.executeBundles([bundle]);
+    pass.end();
+
+    const cPass = enc.beginComputePass();
+    cPass.setPipeline({});
+    cPass.dispatchWorkgroups(8, 8);
+    cPass.end();
+
+    const snapBeforeFlush = diag.tracker.frameSnapshot();
+    assert.equal(snapBeforeFlush.textureUploadBytes, 78 * 40 * 4);
+    assert.equal(snapBeforeFlush.renderPasses, 2);
+    assert.equal(snapBeforeFlush.drawCalls, 1 + 3 + 1);
+    assert.equal(snapBeforeFlush.bindGroupSwitches, 1 + 3);
+    assert.equal(snapBeforeFlush.pipelineSwitches, 1 + 1 + 1);
+    assert.equal(diag.tracker.liveTextureSnapshot().liveTextures, 70);
+    assert.equal(diag.tracker.liveTextureSnapshot().smallTextures, 69);
+
+    diag.endFrame(1);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(diag.timer.latestDurationMs, 2.5);
+
+    diag.restore();
+  });
+
+  it("flags texture-atlas-fragmentation, excessive-render-passes, high-bind-group-churn, excessive-active-scene-nodes, and vsync-masked-headroom", () => {
+    let clockMs = 1_000;
+    const profiler = api.createProfiler({
+      context: {
+        id: "renderer",
+        processName: "Game Client",
+        threadName: "Renderer main",
+        processId: 1,
+        threadId: 1,
+      },
+      clock: () => clockMs,
+      sessionId: "arch-audit-v030",
+    });
+    const tracker = api.createGpuBandwidthTracker(profiler);
+
+    for (let i = 0; i < 120; i += 1) {
+      tracker.recordTextureAllocated(78 * 40 * 4, true);
+    }
+    tracker.recordSceneInventory({
+      totalNodes: 36_864,
+      activeNodes: 36_864,
+    });
+
+    for (let f = 1; f <= 30; f += 1) {
+      profiler.counter("renderer", "Frame interval", 13.333, "ms", undefined, f);
+      const s = profiler.begin("renderer", "Scene update", undefined, f);
+      clockMs += 2.2;
+      profiler.end(s);
+      tracker.recordRenderPass(12);
+      tracker.recordBindGroupSwitch(420);
+      tracker.recordPipelineSwitch(45);
+      tracker.recordDrawCall(180);
+      tracker.flushFrame(f);
+      clockMs += 11.133;
+    }
+
+    profiler.pause();
+    const trace = api.profilerSnapshotToTrace(profiler.snapshot({ application: "VSyncMaskedGame" }));
+    const report = api.analyzeProfileTrace(trace, { requireUncapped: true });
+    const kinds = new Set(report.bottleneckFindings.map((x) => x.kind));
+
+    assert.ok(kinds.has("texture-atlas-fragmentation"));
+    assert.ok(kinds.has("excessive-render-passes"));
+    assert.ok(kinds.has("high-bind-group-churn"));
+    assert.ok(kinds.has("excessive-active-scene-nodes"));
+    assert.ok(kinds.has("vsync-masked-headroom"));
+  });
 });

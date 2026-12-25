@@ -1,7 +1,7 @@
 {
   "name": "@dev-zetta/microprofiler",
-  "version": "0.2.0",
-  "description": "Bounded multi-lane MicroProfiler with zero-allocation typed-array rings, universal WebGL/WebGPU upload bandwidth & scene-resource auditing, Worker/IPC transports, Canvas2D timeline & overlay UI, offline HTML viewer, and Perfetto Chrome Trace export.",
+  "version": "0.3.0",
+  "description": "Bounded multi-lane MicroProfiler with zero-allocation typed-array rings, universal WebGL/WebGPU device/queue pipeline, render-pass, bind-group, texture-fragmentation & hardware GPU timer diagnostics, Worker/IPC transports, Canvas2D overlay UI, offline HTML viewer, and Perfetto Chrome Trace export.",
   "license": "MIT",
   "author": "Gabriel Max <dev@zetta.app>",
   "repository": {

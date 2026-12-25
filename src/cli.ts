@@ -29,6 +29,10 @@ const FLAGS_WITH_VALUE = new Set([
   "--max-gpu-upload-mbps",
   "--max-gpu-upload-kb-per-frame",
   "--max-disabled-nodes",
+  "--max-active-nodes",
+  "--max-render-passes",
+  "--max-bind-groups",
+  "--max-small-textures",
   "--frame-budget-ms",
 ]);
 
@@ -36,6 +40,7 @@ export async function runAnalyzeCli(argv = process.argv.slice(2)): Promise<void>
   const json = argv.includes("--json");
   const failOnFindings = argv.includes("--fail-on-findings");
   const failOnCritical = argv.includes("--fail-on-critical");
+  const requireUncapped = argv.includes("--require-uncapped");
 
   let filename: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
@@ -52,16 +57,21 @@ export async function runAnalyzeCli(argv = process.argv.slice(2)): Promise<void>
 
   if (!filename) {
     throw new Error(
-      "usage: microprofiler-analyze <trace.json> [--json] [--fail-on-findings|--fail-on-critical] [--max-gpu-upload-mbps=<n>] [--max-gpu-upload-kb-per-frame=<n>] [--max-disabled-nodes=<n>] [--frame-budget-ms=<n>]",
+      "usage: microprofiler-analyze <trace.json> [--json] [--fail-on-findings|--fail-on-critical] [--require-uncapped] [--max-gpu-upload-mbps=<n>] [--max-gpu-upload-kb-per-frame=<n>] [--max-disabled-nodes=<n>] [--max-active-nodes=<n>] [--max-render-passes=<n>] [--max-bind-groups=<n>] [--max-small-textures=<n>] [--frame-budget-ms=<n>]",
     );
   }
 
   const maxUploadMbps = parseNumericFlag(argv, "--max-gpu-upload-mbps");
   const maxUploadKbPerFrame = parseNumericFlag(argv, "--max-gpu-upload-kb-per-frame");
   const maxDisabledNodes = parseNumericFlag(argv, "--max-disabled-nodes");
+  const maxActiveNodes = parseNumericFlag(argv, "--max-active-nodes");
+  const maxRenderPasses = parseNumericFlag(argv, "--max-render-passes");
+  const maxBindGroups = parseNumericFlag(argv, "--max-bind-groups");
+  const maxSmallTextures = parseNumericFlag(argv, "--max-small-textures");
   const frameBudgetMs = parseNumericFlag(argv, "--frame-budget-ms");
 
   const options: TraceAnalysisOptions = {
+    ...(requireUncapped ? { requireUncapped: true } : {}),
     ...(maxUploadMbps !== undefined
       ? { warnGpuUploadMbps: maxUploadMbps, criticalGpuUploadMbps: maxUploadMbps * 2 }
       : {}),
@@ -72,6 +82,18 @@ export async function runAnalyzeCli(argv = process.argv.slice(2)): Promise<void>
         }
       : {}),
     ...(maxDisabledNodes !== undefined ? { warnDisabledNodeCount: maxDisabledNodes } : {}),
+    ...(maxActiveNodes !== undefined
+      ? { warnActiveNodeCount: maxActiveNodes, criticalActiveNodeCount: maxActiveNodes * 3 }
+      : {}),
+    ...(maxRenderPasses !== undefined
+      ? { warnRenderPassesPerFrame: maxRenderPasses, criticalRenderPassesPerFrame: maxRenderPasses * 2 }
+      : {}),
+    ...(maxBindGroups !== undefined
+      ? { warnBindGroupsPerFrame: maxBindGroups, criticalBindGroupsPerFrame: maxBindGroups * 3 }
+      : {}),
+    ...(maxSmallTextures !== undefined
+      ? { warnSmallTextureCount: maxSmallTextures, criticalSmallTextureCount: maxSmallTextures * 4 }
+      : {}),
     ...(frameBudgetMs !== undefined ? { frameBudgetMs } : {}),
   };
 
@@ -96,7 +118,6 @@ export async function runAnalyzeCli(argv = process.argv.slice(2)): Promise<void>
 function isMainModule(entry: string | undefined): boolean {
   if (!entry) return false;
   try {
-    // npm's POSIX bin is a symlink, while Node resolves the module's real path.
     return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return false;

@@ -535,7 +535,7 @@ export class MicroProfilerTimeline {
       const report = analyzeProfileTrace(profilerSnapshotToTrace(this.#snapshot));
       if (report.gpuBandwidth.frameSamples > 0) {
         this.#line(
-          `GPU bandwidth · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB total · ${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s · p95 ${(report.gpuBandwidth.p95UploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · peak ${(report.gpuBandwidth.peakUploadBytesPerFrame / 1024).toFixed(1)} KiB/frame · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame}`,
+          `GPU pipeline · ${(report.gpuBandwidth.totalUploadBytes / (1024 * 1024)).toFixed(2)} MB (${report.gpuBandwidth.uploadMegabytesPerSecond.toFixed(2)} MB/s) · p95 draws ${report.gpuBandwidth.p95DrawCallsPerFrame} · p95 passes ${report.gpuBandwidth.p95RenderPassesPerFrame} · p95 binds ${report.gpuBandwidth.p95BindGroupsPerFrame}${report.gpuBandwidth.p95GpuDrawDurationMs !== null ? ` · GPU p95 ${report.gpuBandwidth.p95GpuDrawDurationMs.toFixed(2)} ms` : ""}`,
         );
       }
       if (report.sceneResources.totalNodes !== null || report.sceneResources.disabledNodes !== null) {
